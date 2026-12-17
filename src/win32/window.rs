@@ -1003,13 +1003,11 @@ unsafe fn handle_control_command(
         IDC_PRESET_APPLY_BTN if notify_code == BN_CLICKED => {
             let sel = SendMessageW(st.preset_combo, CB_GETCURSEL, 0, 0);
             let snap = st.worker.snapshot();
-            if sel >= 0 {
-                if let Some(preset) = snap.presets.get(sel as usize) {
-                    st.worker.send(AppCommand::ApplyPreset {
-                        target: st.selected_target.clone(),
-                        preset: preset.clone(),
-                    });
-                }
+            if let Some(preset) = usize::try_from(sel).ok().and_then(|i| snap.presets.get(i)) {
+                st.worker.send(AppCommand::ApplyPreset {
+                    target: st.selected_target.clone(),
+                    preset: preset.clone(),
+                });
             }
         }
         IDC_PRESET_SAVE_BTN if notify_code == BN_CLICKED => {
@@ -1025,11 +1023,9 @@ unsafe fn handle_control_command(
         IDC_PRESET_DEL_BTN if notify_code == BN_CLICKED => {
             let sel = SendMessageW(st.preset_combo, CB_GETCURSEL, 0, 0);
             let snap = st.worker.snapshot();
-            if sel >= 0 {
-                if let Some(preset) = snap.presets.get(sel as usize) {
-                    st.worker
-                        .send(AppCommand::DeletePreset(preset.name.clone()));
-                }
+            if let Some(preset) = usize::try_from(sel).ok().and_then(|i| snap.presets.get(i)) {
+                st.worker
+                    .send(AppCommand::DeletePreset(preset.name.clone()));
             }
         }
         IDC_AUTOSTART_CHK if notify_code == BN_CLICKED => {

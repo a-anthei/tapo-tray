@@ -36,8 +36,14 @@ jobs:
           targets: x86_64-pc-windows-msvc
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run unit tests
-        run: cargo test --verbose
+        with:
+          save-if: "true"
+      - name: Check library
+        run: cargo check --lib --verbose
+      - name: Run library unit tests
+        run: cargo test --lib --verbose
+      - name: Check binary
+        run: cargo check --bins --verbose
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Build release binary
