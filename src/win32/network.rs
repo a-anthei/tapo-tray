@@ -48,7 +48,7 @@ pub fn enumerate_lan_ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
     }
 
     let mut out = Vec::new();
-    let mut adapter_ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    let mut adapter_ptr = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
 
     unsafe {
         while !adapter_ptr.is_null() {
@@ -63,8 +63,7 @@ pub fn enumerate_lan_ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
                     let sock_ptr = unicast.Address.lpSockaddr;
                     if !sock_ptr.is_null()
                         && (*sock_ptr).sa_family == AF_INET
-                        && unicast.OnLinkPrefixLength > 0
-                        && unicast.OnLinkPrefixLength <= 32
+                        && (1..=32).contains(&unicast.OnLinkPrefixLength)
                     {
                         let sin = &*(sock_ptr.cast::<SOCKADDR_IN>());
                         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));

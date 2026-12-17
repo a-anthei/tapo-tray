@@ -269,7 +269,7 @@ impl ControlWindowState {
                 &format!("Brightness: {}%", self.current_brightness),
             );
 
-            if b.color_temp >= MIN_KELVIN && b.color_temp <= MAX_KELVIN {
+            if (MIN_KELVIN..=MAX_KELVIN).contains(&b.color_temp) {
                 let k = clamp_kelvin(b.color_temp);
                 self.current_mode = PresetMode::ColorTemp { kelvin: k };
                 let step = ((k - MIN_KELVIN) / 50) as LPARAM;
@@ -1435,12 +1435,10 @@ unsafe fn create_centered_dialog(
         right: 1280,
         bottom: 720,
     };
-    if !owner.is_null()
-        && GetWindowRect(owner, &mut anchor) != 0
-        && (anchor.right - anchor.left) > 50
+    if owner.is_null()
+        || GetWindowRect(owner, &mut anchor) == 0
+        || (anchor.right - anchor.left) <= 50
     {
-        // Center over visible owner window
-    } else {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut anchor as *mut RECT).cast(), 0);
     }
 
