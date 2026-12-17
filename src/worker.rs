@@ -1213,6 +1213,9 @@ mod tests {
             WorkerHooks::default(),
         );
 
+        handle.send(AppCommand::RefreshAll);
+        wait_until(&handle, |s| !s.busy && s.bulbs.iter().all(|b| b.online));
+
         handle.send(AppCommand::SaveGroup(BulbGroup {
             name: "Ceiling".to_string(),
             device_ids: vec!["C1".to_string(), "C2".to_string()],
