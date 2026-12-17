@@ -46,11 +46,19 @@ const IDM_CREDENTIALS: usize = 1005;
 const IDM_AUTOSTART: usize = 1006;
 const IDM_QUIT: usize = 1007;
 
-// Dynamic menu command ID ranges.
-const IDM_PRESET_BASE: usize = 2000;
-const IDM_PRESET_MAX: usize = 2999;
-const IDM_BULB_BASE: usize = 3000;
-const IDM_BULB_MAX: usize = 3999;
+// Dynamic menu command ID base (indexes into `TrayAppState::menu_actions`).
+const IDM_DYNAMIC_BASE: usize = 2000;
+
+enum TrayMenuAction {
+    ApplyAction {
+        target: BulbTarget,
+        action: BulbAction,
+    },
+    ApplyPreset {
+        target: BulbTarget,
+        preset: crate::config::Preset,
+    },
+}
 
 struct TrayAppState {
     hinstance: HINSTANCE,
@@ -62,9 +70,8 @@ struct TrayAppState {
     currently_lit: bool,
     taskbar_created_msg: u32,
     creds_dialog_open: bool,
-    /// Snapshot of dynamic menu entries captured when the context menu opened.
-    menu_presets: Vec<crate::config::Preset>,
-    menu_bulb_ids: Vec<String>,
+    /// Dynamic menu actions captured when the context menu opened.
+    menu_actions: Vec<TrayMenuAction>,
 }
 
 impl TrayAppState {
@@ -169,10 +176,15 @@ impl TrayAppState {
         self.creds_dialog_open = false;
     }
 
+    fn push_dynamic_action(&mut self, action: TrayMenuAction) -> usize {
+        let id = IDM_DYNAMIC_BASE + self.menu_actions.len();
+        self.menu_actions.push(action);
+        id
+    }
+
     fn show_context_menu(&mut self) {
         let snap = self.worker.snapshot();
-        self.menu_presets = snap.presets.clone();
-        self.menu_bulb_ids = snap.bulbs.iter().map(|b| b.device_id.clone()).collect();
+        self.menu_actions.clear();
 
         unsafe {
             let menu = CreatePopupMenu();
@@ -187,27 +199,73 @@ impl TrayAppState {
             append_item(menu, MF_STRING, IDM_ALL_ON, "All Lights On");
             append_item(menu, MF_STRING, IDM_ALL_OFF, "All Lights Off");
 
-            // Presets submenu
+            // Global Presets submenu (applies to All Bulbs)
             let preset_menu = CreatePopupMenu();
             if !preset_menu.is_null() {
-                for (i, preset) in self.menu_presets.iter().enumerate() {
-                    if IDM_PRESET_BASE + i > IDM_PRESET_MAX {
-                        break;
-                    }
+                for preset in &snap.presets {
+                    let id = self.push_dynamic_action(TrayMenuAction::ApplyPreset {
+                        target: BulbTarget::All,
+                        preset: preset.clone(),
+                    });
                     let label = format!("{} ({}%)", preset.name, preset.brightness);
-                    append_item(preset_menu, MF_STRING, IDM_PRESET_BASE + i, &label);
+                    append_item(preset_menu, MF_STRING, id, &label);
                 }
                 let presets_w = to_wide("Presets");
                 AppendMenuW(menu, MF_POPUP, preset_menu as usize, presets_w.as_ptr());
             }
 
+            // Per-group submenus (Turn On / Turn Off / Toggle / Presets)
+            if !snap.groups.is_empty() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                for group in &snap.groups {
+                    let grp_menu = CreatePopupMenu();
+                    if grp_menu.is_null() {
+                        continue;
+                    }
+                    let target = BulbTarget::Group(group.name.clone());
+                    let id_on = self.push_dynamic_action(TrayMenuAction::ApplyAction {
+                        target: target.clone(),
+                        action: BulbAction::SetPower(true),
+                    });
+                    let id_off = self.push_dynamic_action(TrayMenuAction::ApplyAction {
+                        target: target.clone(),
+                        action: BulbAction::SetPower(false),
+                    });
+                    let id_toggle = self.push_dynamic_action(TrayMenuAction::ApplyAction {
+                        target: target.clone(),
+                        action: BulbAction::Toggle,
+                    });
+                    append_item(grp_menu, MF_STRING, id_on, "Turn On");
+                    append_item(grp_menu, MF_STRING, id_off, "Turn Off");
+                    append_item(grp_menu, MF_STRING, id_toggle, "Toggle");
+                    if !snap.presets.is_empty() {
+                        AppendMenuW(grp_menu, MF_SEPARATOR, 0, ptr::null());
+                        for preset in &snap.presets {
+                            let pid = self.push_dynamic_action(TrayMenuAction::ApplyPreset {
+                                target: target.clone(),
+                                preset: preset.clone(),
+                            });
+                            let plabel = format!("{} ({}%)", preset.name, preset.brightness);
+                            append_item(grp_menu, MF_STRING, pid, &plabel);
+                        }
+                    }
+
+                    let members: Vec<_> = snap
+                        .bulbs
+                        .iter()
+                        .filter(|b| group.device_ids.contains(&b.device_id))
+                        .collect();
+                    let on_count = members.iter().filter(|b| b.online && b.is_on).count();
+                    let grp_label = format!("{} ({on_count}/{} on)", group.name, members.len());
+                    let grp_w = to_wide(&grp_label);
+                    AppendMenuW(menu, MF_POPUP, grp_menu as usize, grp_w.as_ptr());
+                }
+            }
+
             // Per-bulb quick toggles
             if !snap.bulbs.is_empty() {
                 AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-                for (i, bulb) in snap.bulbs.iter().enumerate() {
-                    if IDM_BULB_BASE + i > IDM_BULB_MAX {
-                        break;
-                    }
+                for bulb in &snap.bulbs {
                     let check = if bulb.online && bulb.is_on {
                         MF_CHECKED
                     } else {
@@ -222,7 +280,11 @@ impl TrayAppState {
                     } else {
                         format!("{} (Cached / Offline)", bulb.display_name())
                     };
-                    append_item(menu, MF_STRING | check, IDM_BULB_BASE + i, &label);
+                    let id = self.push_dynamic_action(TrayMenuAction::ApplyAction {
+                        target: BulbTarget::Device(bulb.device_id.clone()),
+                        action: BulbAction::Toggle,
+                    });
+                    append_item(menu, MF_STRING | check, id, &label);
                 }
             } else {
                 AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -267,14 +329,22 @@ impl TrayAppState {
     fn handle_menu_command(&mut self, cmd_id: usize) {
         match cmd_id {
             IDM_OPEN_CONTROLS => self.open_or_focus_control_window(),
-            IDM_ALL_ON => self.worker.send(AppCommand::ApplyAction {
-                target: BulbTarget::All,
-                action: BulbAction::SetPower(true),
-            }),
-            IDM_ALL_OFF => self.worker.send(AppCommand::ApplyAction {
-                target: BulbTarget::All,
-                action: BulbAction::SetPower(false),
-            }),
+            IDM_ALL_ON => {
+                let seq = self.worker.next_seq();
+                self.worker.send(AppCommand::ApplyAction {
+                    target: BulbTarget::All,
+                    action: BulbAction::SetPower(true),
+                    seq,
+                });
+            }
+            IDM_ALL_OFF => {
+                let seq = self.worker.next_seq();
+                self.worker.send(AppCommand::ApplyAction {
+                    target: BulbTarget::All,
+                    action: BulbAction::SetPower(false),
+                    seq,
+                });
+            }
             IDM_REDISCOVER => self.worker.send(AppCommand::Discover),
             IDM_CREDENTIALS => self.open_credentials_modal(),
             IDM_AUTOSTART => {
@@ -290,22 +360,26 @@ impl TrayAppState {
                 self.delete_tray_icon();
                 PostQuitMessage(0);
             },
-            id if (IDM_PRESET_BASE..=IDM_PRESET_MAX).contains(&id) => {
-                let idx = id - IDM_PRESET_BASE;
-                if let Some(preset) = self.menu_presets.get(idx).cloned() {
-                    self.worker.send(AppCommand::ApplyPreset {
-                        target: BulbTarget::All,
-                        preset,
-                    });
-                }
-            }
-            id if (IDM_BULB_BASE..=IDM_BULB_MAX).contains(&id) => {
-                let idx = id - IDM_BULB_BASE;
-                if let Some(device_id) = self.menu_bulb_ids.get(idx).cloned() {
-                    self.worker.send(AppCommand::ApplyAction {
-                        target: BulbTarget::Device(device_id),
-                        action: BulbAction::Toggle,
-                    });
+            id if id >= IDM_DYNAMIC_BASE => {
+                let idx = id - IDM_DYNAMIC_BASE;
+                if let Some(entry) = self.menu_actions.get(idx) {
+                    let seq = self.worker.next_seq();
+                    match entry {
+                        TrayMenuAction::ApplyAction { target, action } => {
+                            self.worker.send(AppCommand::ApplyAction {
+                                target: target.clone(),
+                                action: *action,
+                                seq,
+                            });
+                        }
+                        TrayMenuAction::ApplyPreset { target, preset } => {
+                            self.worker.send(AppCommand::ApplyPreset {
+                                target: target.clone(),
+                                preset: preset.clone(),
+                                seq,
+                            });
+                        }
+                    }
                 }
             }
             _ => {}
@@ -387,8 +461,7 @@ pub fn run_tray_loop(
         currently_lit: false,
         taskbar_created_msg: taskbar_msg,
         creds_dialog_open: false,
-        menu_presets: Vec::new(),
-        menu_bulb_ids: Vec::new(),
+        menu_actions: Vec::new(),
     });
 
     app_state.add_tray_icon(&initial_snap);

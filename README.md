@@ -11,11 +11,11 @@ No Home Assistant, no CLI, no browser/Electron/WebView2 runtime, no static IPs, 
   - Control window is created on demand and destroyed completely (`DestroyWindow`) on close.
   - Single-threaded lazy Tokio worker drops idle HTTP pools after 60s and trims the Windows working set.
 - **OpenRGB-Style System Tray**:
-  - **Right-click tray icon**: `Open Controls`, `All Lights On`, `All Lights Off`, `Presets` submenu, per-bulb live status & toggles, `Rediscover Bulbs`, `Credentials...`, `Start with Windows`, `Quit`.
+  - **Right-click tray icon**: `Open Controls`, `All Lights On`, `All Lights Off`, `Presets` submenu, per-group submenus (`Turn On` / `Turn Off` / `Toggle` / `Presets`), per-bulb live status & toggles, `Rediscover Bulbs`, `Credentials...`, `Start with Windows`, `Quit`.
   - **Left-click / double-click tray icon**: Opens or closes the compact native Win32 control window.
 - **Full L530E Control Surface**:
-  - Target `All Bulbs` or individual bulbs.
-  - Power (`Turn On`, `Turn Off`, `Toggle`), Brightness (`1–100%`), Color Temperature (`2500K–6500K`), Full RGB (`ChooseColorW` native picker + `#RRGGBB` input + live swatch), and customizable Quick Presets (`Warm`, `Daylight`, `Dim`, `Focus`, plus save/delete).
+  - Target `All Bulbs`, user-defined **Bulb Groups** (via `Groups...`), or individual bulbs.
+  - Power (`Turn On`, `Turn Off`, `Toggle`), debounced Brightness (`1–100%`) and Color Temperature (`2500K–6500K`) sliders with anti-rubberband sync, Full RGB (`ChooseColorW` native picker + `#RRGGBB` input + live swatch), and customizable Quick Presets (`Warm`, `Daylight`, `Dim`, `Focus`, plus save/delete).
 - **Self-Healing Dynamic LAN Discovery**:
   - Tracks bulbs permanently by hardware `device_id`, caching last-known IPs in `%APPDATA%\tapo-tray\config.json`.
   - Broadcasts UDP `20002` across every active Windows IPv4 subnet (plus `255.255.255.255`) and falls back to a bounded `/24` unicast sweep if an AP filters wired↔wireless broadcasts.

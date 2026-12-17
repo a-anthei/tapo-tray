@@ -41,6 +41,8 @@ pub const OWNER_CLASS_NAME: &str = "TapoTrayOwnerClass";
 pub const CONTROL_CLASS_NAME: &str = "TapoTrayControlClass";
 /// Modal prompt dialog window class.
 pub const DIALOG_CLASS_NAME: &str = "TapoTrayDialogClass";
+/// Bulb group management modal dialog window class.
+pub const GROUP_DIALOG_CLASS_NAME: &str = "TapoTrayGroupDialogClass";
 /// Single-instance mutex name scoped to the current user session.
 pub const SINGLE_INSTANCE_MUTEX: &str = "Local\\TapoTraySingleInstance";
 

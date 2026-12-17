@@ -90,11 +90,36 @@ impl Preset {
     }
 }
 
+/// A user-defined group of bulbs referenced by permanent `device_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulbGroup {
+    pub name: String,
+    #[serde(default)]
+    pub device_ids: Vec<String>,
+}
+
+impl BulbGroup {
+    pub fn sanitized(mut self) -> Self {
+        self.name = self.name.trim().to_string();
+        let mut seen = Vec::with_capacity(self.device_ids.len());
+        for id in self.device_ids.drain(..) {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !seen.iter().any(|s: &String| s == trimmed) {
+                seen.push(trimmed.to_string());
+            }
+        }
+        self.device_ids = seen;
+        self
+    }
+}
+
 /// Persistent non-sensitive application configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub bulbs: Vec<CachedBulb>,
+    #[serde(default)]
+    pub groups: Vec<BulbGroup>,
     #[serde(default = "default_presets")]
     pub presets: Vec<Preset>,
     #[serde(default = "default_custom_colors")]
@@ -105,6 +130,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             bulbs: Vec::new(),
+            groups: Vec::new(),
             presets: default_presets(),
             custom_colors: default_custom_colors(),
         }
@@ -169,6 +195,12 @@ impl AppConfig {
                         format!("invalid config JSON: {err}"),
                     )
                 })?;
+                cfg.groups = cfg
+                    .groups
+                    .into_iter()
+                    .map(BulbGroup::sanitized)
+                    .filter(|g| !g.name.is_empty() && !g.device_ids.is_empty())
+                    .collect();
                 if cfg.presets.is_empty() {
                     cfg.presets = default_presets();
                 } else {
@@ -257,6 +289,40 @@ impl AppConfig {
         self.presets.retain(|p| !p.name.eq_ignore_ascii_case(name));
         self.presets.len() != before
     }
+
+    /// Finds a bulb group by case-insensitive name.
+    pub fn find_group(&self, name: &str) -> Option<&BulbGroup> {
+        self.groups
+            .iter()
+            .find(|g| g.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Inserts or replaces a bulb group by case-insensitive name.
+    pub fn upsert_group(&mut self, group: BulbGroup) -> bool {
+        let group = group.sanitized();
+        if group.name.is_empty() || group.device_ids.is_empty() {
+            return false;
+        }
+        if let Some(existing) = self
+            .groups
+            .iter_mut()
+            .find(|g| g.name.eq_ignore_ascii_case(&group.name))
+        {
+            *existing = group;
+        } else {
+            self.groups.push(group);
+        }
+        self.groups
+            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        true
+    }
+
+    /// Removes a bulb group by case-insensitive name.
+    pub fn remove_group(&mut self, name: &str) -> bool {
+        let before = self.groups.len();
+        self.groups.retain(|g| !g.name.eq_ignore_ascii_case(name));
+        self.groups.len() != before
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +337,7 @@ mod tests {
         assert_eq!(cfg.presets[1].name, "Daylight");
         assert_eq!(cfg.presets[2].name, "Dim");
         assert_eq!(cfg.presets[3].name, "Focus");
+        assert!(cfg.groups.is_empty());
     }
 
     #[test]
@@ -287,6 +354,10 @@ mod tests {
             last_ip: "192.168.1.45".to_string(),
             last_port: 80,
         });
+        assert!(cfg.upsert_group(BulbGroup {
+            name: "Ceiling".to_string(),
+            device_ids: vec!["DEV123".to_string()],
+        }));
         assert!(cfg.upsert_preset(Preset {
             name: "Cyan Vibe".to_string(),
             brightness: 70,
@@ -351,5 +422,45 @@ mod tests {
 
         assert!(cfg.remove_preset("WARM"));
         assert!(!cfg.remove_preset("nonexistent"));
+    }
+
+    #[test]
+    fn group_crud_sanitizes_deduplicates_and_loads_legacy_config() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.upsert_group(BulbGroup {
+            name: "  ".to_string(),
+            device_ids: vec!["D1".to_string()],
+        }));
+        assert!(!cfg.upsert_group(BulbGroup {
+            name: "Empty".to_string(),
+            device_ids: vec![],
+        }));
+
+        assert!(cfg.upsert_group(BulbGroup {
+            name: " Ceiling ".to_string(),
+            device_ids: vec!["D1".to_string(), "D2".to_string(), "D1".to_string()],
+        }));
+        assert_eq!(cfg.groups.len(), 1);
+        assert_eq!(cfg.groups[0].name, "Ceiling");
+        assert_eq!(cfg.groups[0].device_ids, vec!["D1", "D2"]);
+
+        // Case-insensitive update replaces existing entry.
+        assert!(cfg.upsert_group(BulbGroup {
+            name: "ceiling".to_string(),
+            device_ids: vec!["D2".to_string(), "D3".to_string()],
+        }));
+        assert_eq!(cfg.groups.len(), 1);
+        assert_eq!(
+            cfg.find_group("CEILING").unwrap().device_ids,
+            vec!["D2", "D3"]
+        );
+
+        assert!(cfg.remove_group("CEILING"));
+        assert!(cfg.groups.is_empty());
+
+        // Legacy JSON without `groups` field must deserialize cleanly.
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"bulbs":[],"presets":[]}"#).expect("legacy json");
+        assert!(legacy.groups.is_empty());
     }
 }

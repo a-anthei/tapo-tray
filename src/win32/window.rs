@@ -7,7 +7,6 @@
 
 use std::ptr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -19,8 +18,8 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, EM_SETLIMITTEXT, TBM_SETPAGESIZE, TBM_SETPOS, TBM_SETRANGEMAX,
-    TBM_SETRANGEMIN, TBS_HORZ, TBS_NOTICKS, TB_ENDTRACK, TB_LINEDOWN, TB_LINEUP, TB_PAGEDOWN,
-    TB_PAGEUP, TB_THUMBPOSITION, TB_THUMBTRACK, TRACKBAR_CLASSW,
+    TBM_SETRANGEMIN, TBS_HORZ, TBS_NOTICKS, TB_BOTTOM, TB_ENDTRACK, TB_LINEDOWN, TB_LINEUP,
+    TB_PAGEDOWN, TB_PAGEUP, TB_THUMBPOSITION, TB_THUMBTRACK, TB_TOP, TRACKBAR_CLASSW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,17 +27,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsDialogMessageW, LoadCursorW, MessageBoxW,
-    PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    ES_PASSWORD, GWLP_USERDATA, HICON, HMENU, IDC_ARROW, MB_ICONERROR, MB_OK, MSG,
-    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_KEYDOWN, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT,
-    WM_USER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
-    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsDialogMessageW, KillTimer, LoadCursorW,
+    MessageBoxW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK,
+    BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HICON, HMENU, IDC_ARROW,
+    MB_ICONERROR, MB_OK, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_SHOW,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_KEYDOWN, WM_NCCREATE,
+    WM_NCDESTROY, WM_SETFONT, WM_TIMER, WM_USER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::color::{
@@ -46,18 +45,23 @@ use crate::color::{
     rgb_to_colorref, rgb_to_tapo_color, tapo_hs_to_rgb, ColorTarget, MAX_BRIGHTNESS, MAX_KELVIN,
     MIN_BRIGHTNESS, MIN_KELVIN,
 };
-use crate::config::{Preset, PresetMode};
-use crate::tapo_client::{BulbAction, TapoCredentials};
+use crate::config::{BulbGroup, Preset, PresetMode};
+use crate::tapo_client::{BulbAction, BulbSnapshot, TapoCredentials};
 use crate::win32::{
     autostart, get_window_text, set_window_text, to_wide, CONTROL_CLASS_NAME, DIALOG_CLASS_NAME,
-    WM_APP_OPEN_CREDS,
+    GROUP_DIALOG_CLASS_NAME, WM_APP_OPEN_CREDS,
 };
 use crate::worker::{AppCommand, BulbTarget, UiSnapshot, WorkerHandle};
 
 const TBM_GETPOS: u32 = WM_USER;
 const SS_LEFT: u32 = 0x0000;
 const SS_SUNKEN: u32 = 0x1000;
-const SLIDER_THROTTLE: Duration = Duration::from_millis(150);
+
+/// One-shot Win32 timer IDs for trailing-edge slider debouncing (killed immediately on fire).
+const IDT_BRIGHT_DEBOUNCE: usize = 1;
+const IDT_KELVIN_DEBOUNCE: usize = 2;
+/// Trailing debounce window after the last slider input before dispatching to LAN bulbs.
+const SLIDER_DEBOUNCE_MS: u32 = 250;
 
 // Control IDs for the main control window.
 const IDC_TARGET_COMBO: usize = 101;
@@ -78,6 +82,7 @@ const IDC_PRESET_SAVE_BTN: usize = 115;
 const IDC_PRESET_DEL_BTN: usize = 116;
 const IDC_AUTOSTART_CHK: usize = 117;
 const IDC_REFRESH_BTN: usize = 118;
+const IDC_GROUPS_BTN: usize = 119;
 
 // Control IDs for modal dialogs.
 const IDC_DLG_OK: usize = 201;
@@ -85,6 +90,14 @@ const IDC_DLG_CANCEL: usize = 202;
 const IDC_DLG_CLEAR: usize = 203;
 const IDC_DLG_EDIT_1: usize = 204;
 const IDC_DLG_EDIT_2: usize = 205;
+
+// Control IDs for the Manage Bulb Groups dialog.
+const IDC_GRP_COMBO: usize = 301;
+const IDC_GRP_NAME_EDIT: usize = 302;
+const IDC_GRP_SAVE_BTN: usize = 303;
+const IDC_GRP_DEL_BTN: usize = 304;
+const IDC_GRP_CLOSE_BTN: usize = 305;
+const IDC_GRP_BULB_BASE: usize = 400;
 
 #[inline]
 fn scale(px: i32, dpi: u32) -> i32 {
@@ -118,6 +131,7 @@ fn create_system_message_font(dpi: u32) -> HFONT {
 pub(crate) fn register_window_classes(hinstance: HINSTANCE, icon: HICON) {
     let ctrl_class = to_wide(CONTROL_CLASS_NAME);
     let dlg_class = to_wide(DIALOG_CLASS_NAME);
+    let grp_class = to_wide(GROUP_DIALOG_CLASS_NAME);
     unsafe {
         let cursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         let bg = (COLOR_BTNFACE + 1) as usize as HBRUSH;
@@ -149,6 +163,20 @@ pub(crate) fn register_window_classes(hinstance: HINSTANCE, icon: HICON) {
             lpszClassName: dlg_class.as_ptr(),
         };
         RegisterClassW(&wc_dlg);
+
+        let wc_grp = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(group_dialog_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: icon,
+            hCursor: cursor,
+            hbrBackground: bg,
+            lpszMenuName: ptr::null(),
+            lpszClassName: grp_class.as_ptr(),
+        };
+        RegisterClassW(&wc_grp);
     }
 }
 
@@ -171,15 +199,20 @@ struct ControlWindowState {
     autostart_chk: HWND,
     status_label: HWND,
 
-    /// Index 0 = All Bulbs, index 1.. = `bulb_ids[idx - 1]`.
-    bulb_ids: Vec<String>,
+    /// Targets corresponding 1:1 with `target_combo` entries (All, Groups..., Bulbs...).
+    target_entries: Vec<BulbTarget>,
+    last_target_labels: Vec<String>,
+    last_preset_labels: Vec<String>,
     selected_target: BulbTarget,
     current_brightness: u8,
     current_mode: PresetMode,
     custom_colors: [u32; 16],
 
     syncing_ui: bool,
-    last_slider_send: Instant,
+    pending_bright: Option<(BulbTarget, u8)>,
+    pending_kelvin: Option<(BulbTarget, u16)>,
+    bright_inflight_seq: Option<u64>,
+    kelvin_inflight_seq: Option<u64>,
 }
 
 impl ControlWindowState {
@@ -202,51 +235,142 @@ impl ControlWindowState {
         set_window_text(self.hex_edit, &format_hex_rgb(r, g, b));
     }
 
+    unsafe fn flush_pending_bright(&mut self, hwnd: HWND) {
+        KillTimer(hwnd, IDT_BRIGHT_DEBOUNCE);
+        if let Some((target, brightness)) = self.pending_bright.take() {
+            let seq = self.worker.next_seq();
+            self.bright_inflight_seq = Some(seq);
+            self.worker.send(AppCommand::ApplyAction {
+                target,
+                action: BulbAction::SetBrightness(brightness),
+                seq,
+            });
+        }
+    }
+
+    unsafe fn flush_pending_kelvin(&mut self, hwnd: HWND) {
+        KillTimer(hwnd, IDT_KELVIN_DEBOUNCE);
+        if let Some((target, kelvin)) = self.pending_kelvin.take() {
+            let seq = self.worker.next_seq();
+            self.kelvin_inflight_seq = Some(seq);
+            self.worker.send(AppCommand::ApplyAction {
+                target,
+                action: BulbAction::SetColorTemp(kelvin),
+                seq,
+            });
+        }
+    }
+
+    unsafe fn cancel_pending_bright(&mut self, hwnd: HWND) {
+        KillTimer(hwnd, IDT_BRIGHT_DEBOUNCE);
+        self.pending_bright = None;
+    }
+
+    unsafe fn cancel_pending_kelvin(&mut self, hwnd: HWND) {
+        KillTimer(hwnd, IDT_KELVIN_DEBOUNCE);
+        self.pending_kelvin = None;
+    }
+
     fn sync_from_snapshot(&mut self, hwnd: HWND, snap: &UiSnapshot) {
         self.syncing_ui = true;
         self.custom_colors = snap.custom_colors;
 
-        // 1. Rebuild target dropdown preserving previous selection if still present.
-        self.bulb_ids = snap.bulbs.iter().map(|b| b.device_id.clone()).collect();
-        unsafe {
-            SendMessageW(self.target_combo, CB_RESETCONTENT, 0, 0);
-            let all_label = to_wide(&format!("All Bulbs ({})", snap.bulbs.len()));
-            SendMessageW(
-                self.target_combo,
-                CB_ADDSTRING,
-                0,
-                all_label.as_ptr() as LPARAM,
-            );
-            for b in &snap.bulbs {
-                let state_txt = if !b.online {
-                    "Offline".to_string()
-                } else if b.is_on {
-                    format!("ON {}%", b.brightness)
-                } else {
-                    "OFF".to_string()
-                };
-                let entry = to_wide(&format!("{} — {} [{}]", b.display_name(), state_txt, b.ip));
-                SendMessageW(self.target_combo, CB_ADDSTRING, 0, entry.as_ptr() as LPARAM);
+        // Release slider locks once the worker finishes our latest dispatched sequence.
+        if let Some(seq) = self.bright_inflight_seq {
+            if snap.last_completed_seq >= seq {
+                self.bright_inflight_seq = None;
             }
+        }
+        if let Some(seq) = self.kelvin_inflight_seq {
+            if snap.last_completed_seq >= seq {
+                self.kelvin_inflight_seq = None;
+            }
+        }
+        let bright_locked = self.pending_bright.is_some() || self.bright_inflight_seq.is_some();
+        let kelvin_locked = self.pending_kelvin.is_some() || self.kelvin_inflight_seq.is_some();
 
-            let sel_idx = match &self.selected_target {
-                BulbTarget::All => 0usize,
-                BulbTarget::Device(id) => self
-                    .bulb_ids
-                    .iter()
-                    .position(|x| x == id)
-                    .map(|i| i + 1)
-                    .unwrap_or_else(|| {
-                        self.selected_target = BulbTarget::All;
-                        0
-                    }),
-            };
-            SendMessageW(self.target_combo, CB_SETCURSEL, sel_idx, 0);
+        // 1. Rebuild target dropdown (All Bulbs -> Groups -> Individual Bulbs) only when labels change.
+        let mut target_entries: Vec<BulbTarget> =
+            Vec::with_capacity(1 + snap.groups.len() + snap.bulbs.len());
+        let mut target_labels: Vec<String> =
+            Vec::with_capacity(1 + snap.groups.len() + snap.bulbs.len());
+
+        target_entries.push(BulbTarget::All);
+        target_labels.push(format!("All Bulbs ({})", snap.bulbs.len()));
+
+        for g in &snap.groups {
+            let members: Vec<&BulbSnapshot> = snap
+                .bulbs
+                .iter()
+                .filter(|b| g.device_ids.contains(&b.device_id))
+                .collect();
+            let on_count = members.iter().filter(|b| b.online && b.is_on).count();
+            let total = members.len();
+            target_entries.push(BulbTarget::Group(g.name.clone()));
+            target_labels.push(format!("[Group] {} ({on_count}/{total} on)", g.name));
         }
 
-        // 2. Sync sliders + color preview from the selected bulb (or first online bulb).
+        for b in &snap.bulbs {
+            let state_txt = if !b.online {
+                "Offline".to_string()
+            } else if b.is_on {
+                format!("ON {}%", b.brightness)
+            } else {
+                "OFF".to_string()
+            };
+            target_entries.push(BulbTarget::Device(b.device_id.clone()));
+            target_labels.push(format!("{} — {} [{}]", b.display_name(), state_txt, b.ip));
+        }
+
+        self.target_entries = target_entries;
+        let sel_idx = self
+            .target_entries
+            .iter()
+            .position(|entry| match (entry, &self.selected_target) {
+                (BulbTarget::All, BulbTarget::All) => true,
+                (BulbTarget::Group(a), BulbTarget::Group(b)) => a.eq_ignore_ascii_case(b),
+                (BulbTarget::Device(a), BulbTarget::Device(b)) => a == b,
+                _ => false,
+            })
+            .unwrap_or_else(|| {
+                self.selected_target = BulbTarget::All;
+                0
+            });
+
+        unsafe {
+            if target_labels != self.last_target_labels {
+                SendMessageW(self.target_combo, CB_RESETCONTENT, 0, 0);
+                for label in &target_labels {
+                    let wide = to_wide(label);
+                    SendMessageW(self.target_combo, CB_ADDSTRING, 0, wide.as_ptr() as LPARAM);
+                }
+                self.last_target_labels = target_labels;
+                SendMessageW(self.target_combo, CB_SETCURSEL, sel_idx, 0);
+            } else {
+                let cur_sel = SendMessageW(self.target_combo, CB_GETCURSEL, 0, 0);
+                if cur_sel != sel_idx as isize {
+                    SendMessageW(self.target_combo, CB_SETCURSEL, sel_idx, 0);
+                }
+            }
+        }
+
+        // 2. Sync sliders + color preview from the active target (skipping locked sliders to prevent rubberbanding).
         let active_bulb = match &self.selected_target {
             BulbTarget::Device(id) => snap.bulbs.iter().find(|b| &b.device_id == id),
+            BulbTarget::Group(name) => snap
+                .groups
+                .iter()
+                .find(|g| g.name.eq_ignore_ascii_case(name))
+                .and_then(|g| {
+                    snap.bulbs
+                        .iter()
+                        .find(|b| b.online && g.device_ids.contains(&b.device_id))
+                        .or_else(|| {
+                            snap.bulbs
+                                .iter()
+                                .find(|b| g.device_ids.contains(&b.device_id))
+                        })
+                }),
             BulbTarget::All => snap
                 .bulbs
                 .iter()
@@ -255,71 +379,83 @@ impl ControlWindowState {
         };
 
         if let Some(b) = active_bulb {
-            self.current_brightness = clamp_brightness(b.brightness);
-            unsafe {
-                SendMessageW(
-                    self.bright_slider,
-                    TBM_SETPOS,
-                    1,
-                    self.current_brightness as LPARAM,
+            if !bright_locked {
+                self.current_brightness = clamp_brightness(b.brightness);
+                unsafe {
+                    SendMessageW(
+                        self.bright_slider,
+                        TBM_SETPOS,
+                        1,
+                        self.current_brightness as LPARAM,
+                    );
+                }
+                set_window_text(
+                    self.bright_label,
+                    &format!("Brightness: {}%", self.current_brightness),
                 );
             }
-            set_window_text(
-                self.bright_label,
-                &format!("Brightness: {}%", self.current_brightness),
-            );
 
-            if (MIN_KELVIN..=MAX_KELVIN).contains(&b.color_temp) {
-                let k = clamp_kelvin(b.color_temp);
-                self.current_mode = PresetMode::ColorTemp { kelvin: k };
-                let step = ((k - MIN_KELVIN) / 50) as LPARAM;
-                unsafe {
-                    SendMessageW(self.kelvin_slider, TBM_SETPOS, 1, step);
+            if !kelvin_locked {
+                if (MIN_KELVIN..=MAX_KELVIN).contains(&b.color_temp) {
+                    let k = clamp_kelvin(b.color_temp);
+                    self.current_mode = PresetMode::ColorTemp { kelvin: k };
+                    let step = ((k - MIN_KELVIN) / 50) as LPARAM;
+                    unsafe {
+                        SendMessageW(self.kelvin_slider, TBM_SETPOS, 1, step);
+                    }
+                    set_window_text(self.kelvin_label, &format!("Color Temp: {k}K"));
+                    let (r, g, bl) = kelvin_to_rgb(k);
+                    self.set_swatch(hwnd, r, g, bl);
+                } else if let (Some(h), Some(s)) = (b.hue, b.saturation) {
+                    let sat = s.clamp(1, 100);
+                    self.current_mode = PresetMode::HueSat {
+                        hue: h,
+                        saturation: sat,
+                    };
+                    set_window_text(
+                        self.kelvin_label,
+                        &format!("Color Temp: RGB Mode (H:{h}° S:{sat}%)"),
+                    );
+                    let (r, g, bl) = tapo_hs_to_rgb(h, sat);
+                    self.set_swatch(hwnd, r, g, bl);
                 }
-                set_window_text(self.kelvin_label, &format!("Color Temp: {k}K"));
-                let (r, g, bl) = kelvin_to_rgb(k);
-                self.set_swatch(hwnd, r, g, bl);
-            } else if let (Some(h), Some(s)) = (b.hue, b.saturation) {
-                let sat = s.clamp(1, 100);
-                self.current_mode = PresetMode::HueSat {
-                    hue: h,
-                    saturation: sat,
-                };
-                set_window_text(
-                    self.kelvin_label,
-                    &format!("Color Temp: RGB Mode (H:{h}° S:{sat}%)"),
-                );
-                let (r, g, bl) = tapo_hs_to_rgb(h, sat);
-                self.set_swatch(hwnd, r, g, bl);
             }
         }
 
-        // 3. Rebuild presets dropdown preserving current index when possible.
+        // 3. Rebuild presets dropdown only when preset list changes.
+        let preset_labels: Vec<String> = snap
+            .presets
+            .iter()
+            .map(|p| match p.mode {
+                PresetMode::ColorTemp { kelvin } => {
+                    format!("{} ({}K, {}%)", p.name, kelvin, p.brightness)
+                }
+                PresetMode::HueSat { hue, saturation } => {
+                    format!(
+                        "{} (H:{}° S:{}%, {}%)",
+                        p.name, hue, saturation, p.brightness
+                    )
+                }
+            })
+            .collect();
+
         unsafe {
-            let prev_sel = SendMessageW(self.preset_combo, CB_GETCURSEL, 0, 0);
-            SendMessageW(self.preset_combo, CB_RESETCONTENT, 0, 0);
-            for p in &snap.presets {
-                let label = match p.mode {
-                    PresetMode::ColorTemp { kelvin } => {
-                        format!("{} ({}K, {}%)", p.name, kelvin, p.brightness)
-                    }
-                    PresetMode::HueSat { hue, saturation } => {
-                        format!(
-                            "{} (H:{}° S:{}%, {}%)",
-                            p.name, hue, saturation, p.brightness
-                        )
-                    }
-                };
-                let w = to_wide(&label);
-                SendMessageW(self.preset_combo, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
-            }
-            if !snap.presets.is_empty() {
-                let clamped = if prev_sel >= 0 && (prev_sel as usize) < snap.presets.len() {
-                    prev_sel as usize
-                } else {
-                    0
-                };
-                SendMessageW(self.preset_combo, CB_SETCURSEL, clamped, 0);
+            if preset_labels != self.last_preset_labels {
+                let prev_sel = SendMessageW(self.preset_combo, CB_GETCURSEL, 0, 0);
+                SendMessageW(self.preset_combo, CB_RESETCONTENT, 0, 0);
+                for label in &preset_labels {
+                    let w = to_wide(label);
+                    SendMessageW(self.preset_combo, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+                }
+                if !preset_labels.is_empty() {
+                    let clamped = if prev_sel >= 0 && (prev_sel as usize) < preset_labels.len() {
+                        prev_sel as usize
+                    } else {
+                        0
+                    };
+                    SendMessageW(self.preset_combo, CB_SETCURSEL, clamped, 0);
+                }
+                self.last_preset_labels = preset_labels;
             }
 
             let checked = if autostart::is_enabled() {
@@ -336,7 +472,12 @@ impl ControlWindowState {
     }
 
     fn apply_rgb(&mut self, hwnd: HWND, r: u8, g: u8, b: u8) {
+        unsafe {
+            self.cancel_pending_kelvin(hwnd);
+        }
         self.set_swatch(hwnd, r, g, b);
+        let seq = self.worker.next_seq();
+        self.kelvin_inflight_seq = Some(seq);
         match rgb_to_tapo_color(r, g, b) {
             ColorTarget::HueSat { hue, saturation } => {
                 self.current_mode = PresetMode::HueSat { hue, saturation };
@@ -347,6 +488,7 @@ impl ControlWindowState {
                 self.worker.send(AppCommand::ApplyAction {
                     target: self.selected_target.clone(),
                     action: BulbAction::SetHueSat { hue, saturation },
+                    seq,
                 });
             }
             ColorTarget::ColorTemp(kelvin) => {
@@ -361,6 +503,7 @@ impl ControlWindowState {
                 self.worker.send(AppCommand::ApplyAction {
                     target: self.selected_target.clone(),
                     action: BulbAction::SetColorTemp(kelvin),
+                    seq,
                 });
             }
         }
@@ -397,13 +540,18 @@ pub(crate) fn open_control_window(
         preset_combo: ptr::null_mut(),
         autostart_chk: ptr::null_mut(),
         status_label: ptr::null_mut(),
-        bulb_ids: Vec::new(),
+        target_entries: Vec::new(),
+        last_target_labels: Vec::new(),
+        last_preset_labels: Vec::new(),
         selected_target: BulbTarget::All,
         current_brightness: 80,
         current_mode: PresetMode::ColorTemp { kelvin: 2700 },
         custom_colors: [0x00FF_FFFF; 16],
         syncing_ui: false,
-        last_slider_send: Instant::now() - SLIDER_THROTTLE,
+        pending_bright: None,
+        pending_kelvin: None,
+        bright_inflight_seq: None,
+        kelvin_inflight_seq: None,
     });
 
     unsafe {
@@ -760,7 +908,7 @@ unsafe fn build_control_children(hwnd: HWND, hinstance: HINSTANCE, dpi: u32) {
         IDC_PRESET_DEL_BTN,
     );
 
-    // Row 7: Autostart + Refresh
+    // Row 7: Autostart + Groups + Refresh
     st.autostart_chk = make(
         "BUTTON",
         "Start with Windows",
@@ -771,6 +919,17 @@ unsafe fn build_control_children(hwnd: HWND, hinstance: HINSTANCE, dpi: u32) {
         180,
         22,
         IDC_AUTOSTART_CHK,
+    );
+    make(
+        "BUTTON",
+        "Groups...",
+        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+        0,
+        222,
+        276,
+        96,
+        24,
+        IDC_GROUPS_BTN,
     );
     make(
         "BUTTON",
@@ -840,6 +999,17 @@ unsafe extern "system" fn control_wnd_proc(
             }
             0
         }
+        WM_TIMER => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ControlWindowState;
+            if let Some(st) = ptr.as_mut() {
+                match wparam {
+                    IDT_BRIGHT_DEBOUNCE => st.flush_pending_bright(hwnd),
+                    IDT_KELVIN_DEBOUNCE => st.flush_pending_kelvin(hwnd),
+                    _ => {}
+                }
+            }
+            0
+        }
         WM_COMMAND => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ControlWindowState;
             if let Some(st) = ptr.as_mut() {
@@ -857,7 +1027,10 @@ unsafe extern "system" fn control_wnd_proc(
         }
         WM_DESTROY => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ControlWindowState;
-            if let Some(st) = ptr.as_ref() {
+            if let Some(st) = ptr.as_mut() {
+                // Flush any pending debounced slider edits before destroying the window.
+                st.flush_pending_bright(hwnd);
+                st.flush_pending_kelvin(hwnd);
                 st.worker.send(AppCommand::SetWindowOpen(false));
                 (st.on_destroyed)();
             }
@@ -888,42 +1061,70 @@ unsafe fn handle_slider_scroll(
     slider_hwnd: HWND,
 ) {
     let scroll_code = (wparam & 0xFFFF) as u32;
-    let is_final = matches!(
+    let is_end = scroll_code == TB_ENDTRACK;
+    let is_value_event = matches!(
         scroll_code,
-        TB_ENDTRACK | TB_THUMBPOSITION | TB_LINEUP | TB_LINEDOWN | TB_PAGEUP | TB_PAGEDOWN
+        TB_THUMBTRACK
+            | TB_THUMBPOSITION
+            | TB_LINEUP
+            | TB_LINEDOWN
+            | TB_PAGEUP
+            | TB_PAGEDOWN
+            | TB_TOP
+            | TB_BOTTOM
     );
-    let is_drag = scroll_code == TB_THUMBTRACK;
-    if !is_final && !is_drag {
+    if !is_value_event && !is_end {
         return;
     }
-
-    let should_send = is_final || st.last_slider_send.elapsed() >= SLIDER_THROTTLE;
 
     if slider_hwnd == st.bright_slider {
         let pos = SendMessageW(st.bright_slider, TBM_GETPOS, 0, 0) as i32;
         let brightness = clamp_brightness(pos.clamp(1, 100) as u8);
+        if is_end {
+            if let Some((_, prev)) = &st.pending_bright {
+                if *prev != brightness {
+                    st.current_brightness = brightness;
+                    set_window_text(st.bright_label, &format!("Brightness: {brightness}%"));
+                    st.pending_bright = Some((st.selected_target.clone(), brightness));
+                    SetTimer(hwnd, IDT_BRIGHT_DEBOUNCE, SLIDER_DEBOUNCE_MS, None);
+                }
+            }
+            return;
+        }
         st.current_brightness = brightness;
         set_window_text(st.bright_label, &format!("Brightness: {brightness}%"));
-        if should_send {
-            st.last_slider_send = Instant::now();
-            st.worker.send(AppCommand::ApplyAction {
-                target: st.selected_target.clone(),
-                action: BulbAction::SetBrightness(brightness),
-            });
+        // Avoid resetting the countdown when TB_THUMBPOSITION repeats the final TB_THUMBTRACK value.
+        let unchanged_release = scroll_code == TB_THUMBPOSITION
+            && st.pending_bright.as_ref().map(|(_, v)| *v) == Some(brightness);
+        if !unchanged_release {
+            st.pending_bright = Some((st.selected_target.clone(), brightness));
+            SetTimer(hwnd, IDT_BRIGHT_DEBOUNCE, SLIDER_DEBOUNCE_MS, None);
         }
     } else if slider_hwnd == st.kelvin_slider {
         let step = SendMessageW(st.kelvin_slider, TBM_GETPOS, 0, 0) as i32;
         let kelvin = clamp_kelvin(MIN_KELVIN + (step.clamp(0, 80) as u16) * 50);
+        if is_end {
+            if let Some((_, prev)) = &st.pending_kelvin {
+                if *prev != kelvin {
+                    st.current_mode = PresetMode::ColorTemp { kelvin };
+                    set_window_text(st.kelvin_label, &format!("Color Temp: {kelvin}K"));
+                    let (r, g, b) = kelvin_to_rgb(kelvin);
+                    st.set_swatch(hwnd, r, g, b);
+                    st.pending_kelvin = Some((st.selected_target.clone(), kelvin));
+                    SetTimer(hwnd, IDT_KELVIN_DEBOUNCE, SLIDER_DEBOUNCE_MS, None);
+                }
+            }
+            return;
+        }
         st.current_mode = PresetMode::ColorTemp { kelvin };
         set_window_text(st.kelvin_label, &format!("Color Temp: {kelvin}K"));
         let (r, g, b) = kelvin_to_rgb(kelvin);
         st.set_swatch(hwnd, r, g, b);
-        if should_send {
-            st.last_slider_send = Instant::now();
-            st.worker.send(AppCommand::ApplyAction {
-                target: st.selected_target.clone(),
-                action: BulbAction::SetColorTemp(kelvin),
-            });
+        let unchanged_release = scroll_code == TB_THUMBPOSITION
+            && st.pending_kelvin.as_ref().map(|(_, v)| *v) == Some(kelvin);
+        if !unchanged_release {
+            st.pending_kelvin = Some((st.selected_target.clone(), kelvin));
+            SetTimer(hwnd, IDT_KELVIN_DEBOUNCE, SLIDER_DEBOUNCE_MS, None);
         }
     }
 }
@@ -936,11 +1137,21 @@ unsafe fn handle_control_command(
 ) {
     match ctrl_id {
         IDC_TARGET_COMBO if notify_code == CBN_SELCHANGE => {
+            // Dispatch any pending debounced slider change for the previous target before switching.
+            st.flush_pending_bright(hwnd);
+            st.flush_pending_kelvin(hwnd);
+            st.bright_inflight_seq = None;
+            st.kelvin_inflight_seq = None;
+
             let sel = SendMessageW(st.target_combo, CB_GETCURSEL, 0, 0);
-            if sel <= 0 {
+            if let Some(target) = usize::try_from(sel)
+                .ok()
+                .and_then(|idx| st.target_entries.get(idx))
+                .cloned()
+            {
+                st.selected_target = target;
+            } else {
                 st.selected_target = BulbTarget::All;
-            } else if let Some(id) = st.bulb_ids.get((sel - 1) as usize) {
-                st.selected_target = BulbTarget::Device(id.clone());
             }
             let snap = st.worker.snapshot();
             st.sync_from_snapshot(hwnd, &snap);
@@ -951,25 +1162,52 @@ unsafe fn handle_control_command(
         IDC_REFRESH_BTN if notify_code == BN_CLICKED => {
             st.worker.send(AppCommand::RefreshAll);
         }
+        IDC_GROUPS_BTN if notify_code == BN_CLICKED => {
+            let snap = st.worker.snapshot();
+            let initial_group = match &st.selected_target {
+                BulbTarget::Group(name) => Some(name.as_str()),
+                _ => None,
+            };
+            match show_groups_dialog(hwnd, &snap.bulbs, &snap.groups, initial_group) {
+                GroupsOutcome::Save(group) => {
+                    st.selected_target = BulbTarget::Group(group.name.clone());
+                    st.worker.send(AppCommand::SaveGroup(group));
+                }
+                GroupsOutcome::Delete(name) => {
+                    if matches!(&st.selected_target, BulbTarget::Group(cur) if cur.eq_ignore_ascii_case(&name))
+                    {
+                        st.selected_target = BulbTarget::All;
+                    }
+                    st.worker.send(AppCommand::DeleteGroup(name));
+                }
+                GroupsOutcome::Close => {}
+            }
+        }
         IDC_CREDS_BTN if notify_code == BN_CLICKED => {
             PostMessageW(st.owner_hwnd, WM_APP_OPEN_CREDS, 0, 0);
         }
         IDC_ON_BTN if notify_code == BN_CLICKED => {
+            let seq = st.worker.next_seq();
             st.worker.send(AppCommand::ApplyAction {
                 target: st.selected_target.clone(),
                 action: BulbAction::SetPower(true),
+                seq,
             });
         }
         IDC_OFF_BTN if notify_code == BN_CLICKED => {
+            let seq = st.worker.next_seq();
             st.worker.send(AppCommand::ApplyAction {
                 target: st.selected_target.clone(),
                 action: BulbAction::SetPower(false),
+                seq,
             });
         }
         IDC_TOGGLE_BTN if notify_code == BN_CLICKED => {
+            let seq = st.worker.next_seq();
             st.worker.send(AppCommand::ApplyAction {
                 target: st.selected_target.clone(),
                 action: BulbAction::Toggle,
+                seq,
             });
         }
         IDC_PICK_COLOR_BTN if notify_code == BN_CLICKED => {
@@ -1003,12 +1241,18 @@ unsafe fn handle_control_command(
             }
         }
         IDC_PRESET_APPLY_BTN if notify_code == BN_CLICKED => {
+            st.cancel_pending_bright(hwnd);
+            st.cancel_pending_kelvin(hwnd);
             let sel = SendMessageW(st.preset_combo, CB_GETCURSEL, 0, 0);
             let snap = st.worker.snapshot();
             if let Some(preset) = usize::try_from(sel).ok().and_then(|i| snap.presets.get(i)) {
+                let seq = st.worker.next_seq();
+                st.bright_inflight_seq = Some(seq);
+                st.kelvin_inflight_seq = Some(seq);
                 st.worker.send(AppCommand::ApplyPreset {
                     target: st.selected_target.clone(),
                     preset: preset.clone(),
+                    seq,
                 });
             }
         }
@@ -1536,6 +1780,458 @@ unsafe extern "system" fn dialog_wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ModalDialogState;
             if let Some(st) = ptr.as_mut() {
                 st.action = DialogAction::Cancel;
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+enum GroupsOutcome {
+    Save(BulbGroup),
+    Delete(String),
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupDialogAction {
+    Pending,
+    Save,
+    Delete,
+    Close,
+}
+
+struct GroupDialogState {
+    font: HFONT,
+    group_combo: HWND,
+    name_edit: HWND,
+    delete_btn: HWND,
+    bulb_checks: Vec<(String, HWND)>,
+    groups: Vec<BulbGroup>,
+    action: GroupDialogAction,
+}
+
+impl GroupDialogState {
+    unsafe fn load_selected_group(&self) {
+        let sel = SendMessageW(self.group_combo, CB_GETCURSEL, 0, 0);
+        if sel <= 0 {
+            set_window_text(self.name_edit, "");
+            for (_, chk) in &self.bulb_checks {
+                SendMessageW(*chk, BM_SETCHECK, BST_UNCHECKED as WPARAM, 0);
+            }
+            EnableWindow(self.delete_btn, 0);
+            return;
+        }
+        let idx = (sel - 1) as usize;
+        if let Some(group) = self.groups.get(idx) {
+            set_window_text(self.name_edit, &group.name);
+            for (dev_id, chk) in &self.bulb_checks {
+                let checked = if group.device_ids.contains(dev_id) {
+                    BST_CHECKED
+                } else {
+                    BST_UNCHECKED
+                };
+                SendMessageW(*chk, BM_SETCHECK, checked as WPARAM, 0);
+            }
+            EnableWindow(self.delete_btn, 1);
+        }
+    }
+}
+
+/// Shows a simple native Win32 modal dialog for creating, editing, and deleting bulb groups.
+fn show_groups_dialog(
+    owner: HWND,
+    bulbs: &[BulbSnapshot],
+    groups: &[BulbGroup],
+    initial_group: Option<&str>,
+) -> GroupsOutcome {
+    if bulbs.is_empty() {
+        let msg = to_wide("Discover at least one bulb first before creating a group.");
+        let cap = to_wide("Tapo Tray");
+        unsafe {
+            MessageBoxW(owner, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+        return GroupsOutcome::Close;
+    }
+
+    let mut outcome = GroupsOutcome::Close;
+
+    unsafe {
+        let hinstance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ptr::null());
+        let visible_bulbs: Vec<&BulbSnapshot> = bulbs.iter().take(24).collect();
+        let two_cols = visible_bulbs.len() > 8;
+        let rows = if two_cols {
+            visible_bulbs.len().div_ceil(2)
+        } else {
+            visible_bulbs.len()
+        };
+
+        let client_w = if two_cols { 440 } else { 360 };
+        let list_top = 104i32;
+        let row_h = 24i32;
+        let btn_y = list_top + (rows as i32) * row_h + 14;
+        let client_h = btn_y + 40;
+
+        let mut state = Box::new(GroupDialogState {
+            font: ptr::null_mut(),
+            group_combo: ptr::null_mut(),
+            name_edit: ptr::null_mut(),
+            delete_btn: ptr::null_mut(),
+            bulb_checks: Vec::with_capacity(visible_bulbs.len()),
+            groups: groups.to_vec(),
+            action: GroupDialogAction::Pending,
+        });
+        let state_ptr: *mut GroupDialogState = &mut *state;
+
+        let class_w = to_wide(GROUP_DIALOG_CLASS_NAME);
+        let title_w = to_wide("Manage Bulb Groups");
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let ex_style = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            style,
+            0,
+            0,
+            client_w,
+            client_h,
+            owner,
+            ptr::null_mut(),
+            hinstance,
+            state_ptr.cast(),
+        );
+        if hwnd.is_null() {
+            return GroupsOutcome::Close;
+        }
+
+        let dpi = {
+            let d = GetDpiForWindow(hwnd);
+            if d == 0 {
+                96
+            } else {
+                d
+            }
+        };
+        let s = |v: i32| scale(v, dpi);
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: s(client_w),
+            bottom: s(client_h),
+        };
+        AdjustWindowRectEx(&mut rc, style, 0, ex_style);
+        let win_w = rc.right - rc.left;
+        let win_h = rc.bottom - rc.top;
+
+        let mut anchor = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        if owner.is_null()
+            || GetWindowRect(owner, &mut anchor) == 0
+            || (anchor.right - anchor.left) <= 50
+        {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut anchor as *mut RECT).cast(), 0);
+        }
+        let x = anchor.left + ((anchor.right - anchor.left) - win_w) / 2;
+        let y = anchor.top + ((anchor.bottom - anchor.top) - win_h) / 2;
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            x.max(0),
+            y.max(0),
+            win_w,
+            win_h,
+            0,
+        );
+
+        let font = create_system_message_font(dpi);
+        state.font = font;
+
+        let make = |class: &str,
+                    text: &str,
+                    ctrl_style: u32,
+                    ex: u32,
+                    cx: i32,
+                    cy: i32,
+                    cw: i32,
+                    ch: i32,
+                    id: usize|
+         -> HWND {
+            let class_wide = to_wide(class);
+            let text_wide = to_wide(text);
+            let child = CreateWindowExW(
+                ex,
+                class_wide.as_ptr(),
+                text_wide.as_ptr(),
+                WS_CHILD | WS_VISIBLE | ctrl_style,
+                s(cx),
+                s(cy),
+                s(cw),
+                s(ch),
+                hwnd,
+                id as HMENU,
+                hinstance,
+                ptr::null(),
+            );
+            if !font.is_null() && !child.is_null() {
+                SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+            }
+            child
+        };
+
+        let field_w = client_w - 86;
+
+        // Row 1: Existing group selector
+        make("STATIC", "Group:", SS_LEFT, 0, 12, 16, 58, 20, 0);
+        state.group_combo = make(
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+            0,
+            74,
+            12,
+            field_w,
+            200,
+            IDC_GRP_COMBO,
+        );
+        let new_label = to_wide("<New Group>");
+        SendMessageW(
+            state.group_combo,
+            CB_ADDSTRING,
+            0,
+            new_label.as_ptr() as LPARAM,
+        );
+        for g in &state.groups {
+            let label = to_wide(&format!("{} ({} bulb(s))", g.name, g.device_ids.len()));
+            SendMessageW(state.group_combo, CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+        }
+
+        // Row 2: Group name input
+        make("STATIC", "Name:", SS_LEFT, 0, 12, 50, 58, 20, 0);
+        state.name_edit = make(
+            "EDIT",
+            "",
+            ES_AUTOHSCROLL as u32 | WS_TABSTOP,
+            WS_EX_CLIENTEDGE,
+            74,
+            46,
+            field_w,
+            24,
+            IDC_GRP_NAME_EDIT,
+        );
+        SendMessageW(state.name_edit, EM_SETLIMITTEXT, 40, 0);
+
+        // Row 3: Bulb membership checkboxes
+        make(
+            "STATIC",
+            "Bulbs in group:",
+            SS_LEFT,
+            0,
+            12,
+            82,
+            client_w - 24,
+            18,
+            0,
+        );
+        let col_w = if two_cols {
+            (client_w - 32) / 2
+        } else {
+            client_w - 24
+        };
+        for (i, bulb) in visible_bulbs.iter().enumerate() {
+            let (col, row) = if two_cols {
+                (i / rows, i % rows)
+            } else {
+                (0, i)
+            };
+            let cx = 12 + (col as i32) * (col_w + 8);
+            let cy = list_top + (row as i32) * row_h;
+            let label = format!("{} [{}]", bulb.display_name(), bulb.ip);
+            let chk = make(
+                "BUTTON",
+                &label,
+                BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+                0,
+                cx,
+                cy,
+                col_w,
+                22,
+                IDC_GRP_BULB_BASE + i,
+            );
+            state.bulb_checks.push((bulb.device_id.clone(), chk));
+        }
+
+        // Bottom buttons
+        make(
+            "BUTTON",
+            "Save Group",
+            BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+            0,
+            12,
+            btn_y,
+            106,
+            28,
+            IDC_GRP_SAVE_BTN,
+        );
+        state.delete_btn = make(
+            "BUTTON",
+            "Delete",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            0,
+            128,
+            btn_y,
+            84,
+            28,
+            IDC_GRP_DEL_BTN,
+        );
+        make(
+            "BUTTON",
+            "Close",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            0,
+            client_w - 96,
+            btn_y,
+            84,
+            28,
+            IDC_GRP_CLOSE_BTN,
+        );
+
+        let initial_idx = initial_group
+            .and_then(|target| {
+                state
+                    .groups
+                    .iter()
+                    .position(|g| g.name.eq_ignore_ascii_case(target))
+                    .map(|i| i + 1)
+            })
+            .unwrap_or(0);
+        SendMessageW(state.group_combo, CB_SETCURSEL, initial_idx, 0);
+        state.load_selected_group();
+
+        let disabled_owner = !owner.is_null();
+        if disabled_owner {
+            EnableWindow(owner, 0);
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(state.name_edit);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN && msg.wParam == usize::from(VK_ESCAPE) {
+                state.action = GroupDialogAction::Close;
+            } else if msg.message == WM_KEYDOWN && msg.wParam == usize::from(VK_RETURN) {
+                state.action = GroupDialogAction::Save;
+            } else if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            match state.action {
+                GroupDialogAction::Pending => {}
+                GroupDialogAction::Save => {
+                    let name = get_window_text(state.name_edit).trim().to_string();
+                    let device_ids: Vec<String> = state
+                        .bulb_checks
+                        .iter()
+                        .filter(|(_, chk)| {
+                            SendMessageW(*chk, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if name.is_empty() {
+                        let m = to_wide("Please enter a group name (e.g., Ceiling).");
+                        let c = to_wide("Tapo Tray");
+                        MessageBoxW(hwnd, m.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
+                        state.action = GroupDialogAction::Pending;
+                        continue;
+                    }
+                    if device_ids.is_empty() {
+                        let m = to_wide("Please select at least one bulb for this group.");
+                        let c = to_wide("Tapo Tray");
+                        MessageBoxW(hwnd, m.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
+                        state.action = GroupDialogAction::Pending;
+                        continue;
+                    }
+                    outcome = GroupsOutcome::Save(BulbGroup { name, device_ids });
+                    break;
+                }
+                GroupDialogAction::Delete => {
+                    let sel = SendMessageW(state.group_combo, CB_GETCURSEL, 0, 0);
+                    if sel > 0 {
+                        if let Some(group) = state.groups.get((sel - 1) as usize) {
+                            outcome = GroupsOutcome::Delete(group.name.clone());
+                            break;
+                        }
+                    }
+                    state.action = GroupDialogAction::Pending;
+                }
+                GroupDialogAction::Close => {
+                    outcome = GroupsOutcome::Close;
+                    break;
+                }
+            }
+        }
+
+        if disabled_owner {
+            EnableWindow(owner, 1);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+        if disabled_owner {
+            SetForegroundWindow(owner);
+        }
+        if !state.font.is_null() {
+            DeleteObject(state.font);
+        }
+    }
+
+    outcome
+}
+
+unsafe extern "system" fn group_dialog_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCCREATE => {
+            let cs = &*(lparam as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORSTATIC => {
+            SetBkMode(wparam as HDC, TRANSPARENT as i32);
+            GetSysColorBrush(COLOR_BTNFACE) as LRESULT
+        }
+        WM_COMMAND => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut GroupDialogState;
+            if let Some(st) = ptr.as_mut() {
+                let id = wparam & 0xFFFF;
+                let code = ((wparam >> 16) & 0xFFFF) as u32;
+                if id == IDC_GRP_COMBO && code == CBN_SELCHANGE {
+                    st.load_selected_group();
+                } else if code == BN_CLICKED {
+                    match id {
+                        IDC_GRP_SAVE_BTN => st.action = GroupDialogAction::Save,
+                        IDC_GRP_DEL_BTN => st.action = GroupDialogAction::Delete,
+                        IDC_GRP_CLOSE_BTN => st.action = GroupDialogAction::Close,
+                        _ => {}
+                    }
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut GroupDialogState;
+            if let Some(st) = ptr.as_mut() {
+                st.action = GroupDialogAction::Close;
             }
             0
         }

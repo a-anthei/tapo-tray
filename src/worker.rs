@@ -5,13 +5,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
 
-use crate::config::{AppConfig, Preset};
+use crate::config::{AppConfig, BulbGroup, Preset};
 use crate::tapo_client::{BulbAction, BulbBackend, BulbSnapshot, ClientError, TapoCredentials};
 
 /// Idle period (while the control window is closed) before cached Tapo HTTP
@@ -22,6 +23,7 @@ pub const DEFAULT_IDLE_REAP_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BulbTarget {
     All,
+    Group(String),
     Device(String),
 }
 
@@ -33,13 +35,17 @@ pub enum AppCommand {
     ApplyAction {
         target: BulbTarget,
         action: BulbAction,
+        seq: u64,
     },
     ApplyPreset {
         target: BulbTarget,
         preset: Preset,
+        seq: u64,
     },
     SavePreset(Preset),
     DeletePreset(String),
+    SaveGroup(BulbGroup),
+    DeleteGroup(String),
     SaveCustomColors([u32; 16]),
     UpdateCredentials(Option<TapoCredentials>),
     SetWindowOpen(bool),
@@ -50,12 +56,15 @@ pub enum AppCommand {
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
     pub bulbs: Vec<BulbSnapshot>,
+    pub groups: Vec<BulbGroup>,
     pub presets: Vec<Preset>,
     pub custom_colors: [u32; 16],
     pub has_credentials: bool,
     pub auth_halted: bool,
     pub busy: bool,
     pub status: String,
+    /// Highest command sequence number finished by the worker (prevents slider rubberbanding).
+    pub last_completed_seq: u64,
 }
 
 /// Platform callbacks injected into the worker so it stays testable on Linux.
@@ -81,10 +90,15 @@ impl Default for WorkerHooks {
 pub struct WorkerHandle {
     tx: mpsc::Sender<AppCommand>,
     state: Arc<Mutex<UiSnapshot>>,
+    next_seq: AtomicU64,
     join: Option<JoinHandle<()>>,
 }
 
 impl WorkerHandle {
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     pub fn send(&self, cmd: AppCommand) {
         let _ = self.tx.send(cmd);
     }
@@ -112,13 +126,14 @@ pub fn coalesce_queued_commands(mut pending: VecDeque<AppCommand>) -> VecDeque<A
     let mut out: VecDeque<AppCommand> = VecDeque::with_capacity(pending.len());
     while let Some(cmd) = pending.pop_front() {
         let replace_idx = match &cmd {
-            AppCommand::ApplyAction { target, action } if is_coalescable(*action) => {
+            AppCommand::ApplyAction { target, action, .. } if is_coalescable(*action) => {
                 out.iter().rposition(|prev| {
                     matches!(
                         prev,
                         AppCommand::ApplyAction {
                             target: pt,
-                            action: pa
+                            action: pa,
+                            ..
                         } if pt == target && same_coalesce_kind(*pa, *action)
                     )
                 })
@@ -180,12 +195,14 @@ pub fn spawn_worker<B: BulbBackend + 'static>(
 
     let shared_state = Arc::new(Mutex::new(UiSnapshot {
         bulbs: initial_bulbs,
+        groups: config.groups.clone(),
         presets: config.presets.clone(),
         custom_colors: config.custom_colors,
         has_credentials: has_creds,
         auth_halted: false,
         busy: false,
         status: initial_status,
+        last_completed_seq: 0,
     }));
 
     let (tx, rx) = mpsc::channel();
@@ -218,6 +235,7 @@ pub fn spawn_worker<B: BulbBackend + 'static>(
     WorkerHandle {
         tx,
         state: shared_state,
+        next_seq: AtomicU64::new(0),
         join: Some(join),
     }
 }
@@ -304,6 +322,25 @@ impl<B: BulbBackend + 'static> WorkerActor<B> {
                     });
                 }
             }
+            AppCommand::SaveGroup(group) => {
+                let display_name = group.name.trim().to_string();
+                if self.config.upsert_group(group) {
+                    let _ = self.config.save_to(&self.config_path);
+                    self.update_state(|st| {
+                        st.groups = self.config.groups.clone();
+                        st.status = format!("Saved group '{display_name}'.");
+                    });
+                }
+            }
+            AppCommand::DeleteGroup(name) => {
+                if self.config.remove_group(&name) {
+                    let _ = self.config.save_to(&self.config_path);
+                    self.update_state(|st| {
+                        st.groups = self.config.groups.clone();
+                        st.status = format!("Deleted group '{name}'.");
+                    });
+                }
+            }
             AppCommand::SaveCustomColors(colors) => {
                 self.config.custom_colors = colors;
                 let _ = self.config.save_to(&self.config_path);
@@ -333,16 +370,25 @@ impl<B: BulbBackend + 'static> WorkerActor<B> {
             AppCommand::RefreshAll => {
                 self.run_refresh_all().await;
             }
-            AppCommand::ApplyAction { target, action } => {
-                self.run_apply_action(target, action).await;
+            AppCommand::ApplyAction {
+                target,
+                action,
+                seq,
+            } => {
+                self.run_apply_action(target, action, seq).await;
             }
-            AppCommand::ApplyPreset { target, preset } => {
+            AppCommand::ApplyPreset {
+                target,
+                preset,
+                seq,
+            } => {
                 self.run_apply_action(
                     target,
                     BulbAction::ApplyPreset {
                         brightness: preset.brightness,
                         mode: preset.mode,
                     },
+                    seq,
                 )
                 .await;
             }
@@ -560,17 +606,40 @@ impl<B: BulbBackend + 'static> WorkerActor<B> {
         });
     }
 
-    async fn run_apply_action(&mut self, target: BulbTarget, action: BulbAction) {
+    fn mark_seq_completed(&self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        self.update_state(|st| {
+            st.last_completed_seq = st.last_completed_seq.max(seq);
+        });
+    }
+
+    async fn run_apply_action(&mut self, target: BulbTarget, action: BulbAction, seq: u64) {
         let Some(creds) = self.require_creds() else {
+            self.mark_seq_completed(seq);
             return;
         };
 
         if self.config.bulbs.is_empty() && !self.run_discover(false).await {
+            self.mark_seq_completed(seq);
             return;
         }
 
         let target_bulbs: Vec<_> = match &target {
             BulbTarget::All => self.config.bulbs.clone(),
+            BulbTarget::Group(group_name) => {
+                if let Some(group) = self.config.find_group(group_name) {
+                    self.config
+                        .bulbs
+                        .iter()
+                        .filter(|b| group.device_ids.contains(&b.device_id))
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
             BulbTarget::Device(id) => self
                 .config
                 .bulbs
@@ -583,20 +652,44 @@ impl<B: BulbBackend + 'static> WorkerActor<B> {
         if target_bulbs.is_empty() {
             self.update_state(|st| {
                 st.busy = false;
-                st.status = "No matching bulbs found. Click Discover.".to_string();
+                st.last_completed_seq = st.last_completed_seq.max(seq);
+                st.status = match &target {
+                    BulbTarget::Group(name) => {
+                        format!("Group '{name}' has no discovered bulbs.")
+                    }
+                    _ => "No matching bulbs found. Click Discover.".to_string(),
+                };
             });
             return;
         }
 
+        // For multi-bulb targets (All or Group), resolve Toggle into a unified
+        // SetPower so mixed-state bulbs switch together instead of flipping out of sync.
+        let effective_action = if matches!(action, BulbAction::Toggle) && target_bulbs.len() > 1 {
+            let target_ids: Vec<&str> = target_bulbs.iter().map(|b| b.device_id.as_str()).collect();
+            let any_on = {
+                let guard = self.shared_state.lock().expect("ui state lock poisoned");
+                guard
+                    .bulbs
+                    .iter()
+                    .any(|b| b.online && b.is_on && target_ids.contains(&b.device_id.as_str()))
+            };
+            BulbAction::SetPower(!any_on)
+        } else {
+            action
+        };
+
         self.set_busy(true, "Applying command...");
 
         // Attempt fast-path concurrently across all targeted bulbs.
-        let (mut updated, retry_ids, auth_err) =
-            self.dispatch_batch(&creds, &target_bulbs, action).await;
+        let (mut updated, retry_ids, auth_err) = self
+            .dispatch_batch(&creds, &target_bulbs, effective_action)
+            .await;
 
         if let Some(msg) = auth_err {
             self.backend.clear_sessions().await;
             self.trip_auth_halt(msg);
+            self.mark_seq_completed(seq);
             return;
         }
 
@@ -626,11 +719,13 @@ impl<B: BulbBackend + 'static> WorkerActor<B> {
 
                     if !retry_bulbs.is_empty() {
                         healed_ips = true;
-                        let (retry_ok, _still_failed, retry_auth_err) =
-                            self.dispatch_batch(&creds, &retry_bulbs, action).await;
+                        let (retry_ok, _still_failed, retry_auth_err) = self
+                            .dispatch_batch(&creds, &retry_bulbs, effective_action)
+                            .await;
                         if let Some(msg) = retry_auth_err {
                             self.backend.clear_sessions().await;
                             self.trip_auth_halt(msg);
+                            self.mark_seq_completed(seq);
                             return;
                         }
                         for (id, snap) in retry_ok {
@@ -641,6 +736,7 @@ impl<B: BulbBackend + 'static> WorkerActor<B> {
                 Err(ClientError::AuthHalted(msg)) => {
                     self.backend.clear_sessions().await;
                     self.trip_auth_halt(msg);
+                    self.mark_seq_completed(seq);
                     return;
                 }
                 Err(_) => {}
@@ -687,6 +783,7 @@ impl<B: BulbBackend + 'static> WorkerActor<B> {
                 .collect();
 
             st.busy = false;
+            st.last_completed_seq = st.last_completed_seq.max(seq);
             st.status = if fail_count == 0 {
                 if healed_ips {
                     format!("Rediscovered IP & updated {ok_count} bulb(s).")
@@ -761,7 +858,7 @@ mod tests {
     use super::*;
     use crate::config::{CachedBulb, PresetMode};
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     struct MockBulb {
         ip: String,
@@ -947,19 +1044,22 @@ mod tests {
     #[test]
     fn coalesces_rapid_slider_drags_to_latest_value() {
         let mut q = VecDeque::new();
-        for b in [10, 20, 30, 45, 77] {
+        for (idx, b) in [10, 20, 30, 45, 77].into_iter().enumerate() {
             q.push_back(AppCommand::ApplyAction {
                 target: BulbTarget::All,
                 action: BulbAction::SetBrightness(b),
+                seq: (idx + 1) as u64,
             });
         }
         q.push_back(AppCommand::ApplyAction {
             target: BulbTarget::All,
             action: BulbAction::SetColorTemp(3000),
+            seq: 6,
         });
         q.push_back(AppCommand::ApplyAction {
             target: BulbTarget::All,
             action: BulbAction::SetColorTemp(5500),
+            seq: 7,
         });
 
         let out = coalesce_queued_commands(q);
@@ -968,14 +1068,16 @@ mod tests {
             out[0],
             AppCommand::ApplyAction {
                 target: BulbTarget::All,
-                action: BulbAction::SetBrightness(77)
+                action: BulbAction::SetBrightness(77),
+                seq: 5,
             }
         ));
         assert!(matches!(
             out[1],
             AppCommand::ApplyAction {
                 target: BulbTarget::All,
-                action: BulbAction::SetColorTemp(5500)
+                action: BulbAction::SetColorTemp(5500),
+                seq: 7,
             }
         ));
     }
@@ -1003,24 +1105,32 @@ mod tests {
             WorkerHooks::default(),
         );
 
+        let seq1 = handle.next_seq();
         handle.send(AppCommand::ApplyAction {
             target: BulbTarget::Device("L1".to_string()),
             action: BulbAction::SetPower(true),
+            seq: seq1,
         });
 
         let st = wait_until(&handle, |s| {
-            !s.busy && s.bulbs.iter().any(|b| b.device_id == "L1" && b.is_on)
+            !s.busy
+                && s.last_completed_seq >= seq1
+                && s.bulbs.iter().any(|b| b.device_id == "L1" && b.is_on)
         });
         assert_eq!(st.bulbs[0].ip, "192.168.1.55");
         assert!(st.bulbs[0].online);
         assert_eq!(backend.discover_calls.load(Ordering::SeqCst), 1);
 
         // Subsequent command hits the healed cached IP directly with zero discovery.
+        let seq2 = handle.next_seq();
         handle.send(AppCommand::ApplyAction {
             target: BulbTarget::Device("L1".to_string()),
             action: BulbAction::SetBrightness(42),
+            seq: seq2,
         });
-        let st2 = wait_until(&handle, |s| !s.busy && s.bulbs[0].brightness == 42);
+        let st2 = wait_until(&handle, |s| {
+            !s.busy && s.last_completed_seq >= seq2 && s.bulbs[0].brightness == 42
+        });
         assert_eq!(st2.bulbs[0].brightness, 42);
         assert_eq!(backend.discover_calls.load(Ordering::SeqCst), 1);
 
@@ -1058,6 +1168,7 @@ mod tests {
         handle.send(AppCommand::ApplyAction {
             target: BulbTarget::All,
             action: BulbAction::SetPower(true),
+            seq: handle.next_seq(),
         });
 
         let st = wait_until(&handle, |s| !s.busy && s.status.contains("1 offline"));
@@ -1065,6 +1176,89 @@ mod tests {
         let l2 = st.bulbs.iter().find(|b| b.device_id == "L2").unwrap();
         assert!(l1.online && l1.is_on);
         assert!(!l2.online);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn group_target_controls_only_member_bulbs_and_toggles_in_sync() {
+        let path = temp_cfg_path("groups");
+        let mut cfg = AppConfig::default();
+        for (id, ip) in [
+            ("C1", "192.168.1.21"),
+            ("C2", "192.168.1.22"),
+            ("D1", "192.168.1.23"),
+        ] {
+            cfg.upsert_bulb(CachedBulb {
+                device_id: id.to_string(),
+                nickname: format!("Bulb {id}"),
+                model: "L530E".to_string(),
+                mac: format!("AA-{id}"),
+                last_ip: ip.to_string(),
+                last_port: 80,
+            });
+        }
+
+        let backend = Arc::new(MockBackend::new(vec![
+            ("C1", "192.168.1.21", false),
+            ("C2", "192.168.1.22", false),
+            ("D1", "192.168.1.23", false),
+        ]));
+        let handle = spawn_worker(
+            Arc::clone(&backend),
+            cfg,
+            path.clone(),
+            Some(TapoCredentials::new("user@example.com", "secret")),
+            WorkerHooks::default(),
+        );
+
+        handle.send(AppCommand::SaveGroup(BulbGroup {
+            name: "Ceiling".to_string(),
+            device_ids: vec!["C1".to_string(), "C2".to_string()],
+        }));
+        wait_until(&handle, |s| s.groups.len() == 1);
+
+        // Turn on only C1 so Ceiling is in a mixed (1 on / 1 off) state.
+        let s1 = handle.next_seq();
+        handle.send(AppCommand::ApplyAction {
+            target: BulbTarget::Device("C1".to_string()),
+            action: BulbAction::SetPower(true),
+            seq: s1,
+        });
+        wait_until(&handle, |s| !s.busy && s.last_completed_seq >= s1);
+
+        // Toggling Ceiling when C1 is ON should turn BOTH C1 and C2 OFF, leaving D1 untouched.
+        let s2 = handle.next_seq();
+        handle.send(AppCommand::ApplyAction {
+            target: BulbTarget::Group("Ceiling".to_string()),
+            action: BulbAction::Toggle,
+            seq: s2,
+        });
+        let st = wait_until(&handle, |s| !s.busy && s.last_completed_seq >= s2);
+        let c1 = st.bulbs.iter().find(|b| b.device_id == "C1").unwrap();
+        let c2 = st.bulbs.iter().find(|b| b.device_id == "C2").unwrap();
+        let d1 = st.bulbs.iter().find(|b| b.device_id == "D1").unwrap();
+        assert!(!c1.is_on && !c2.is_on);
+        assert!(!d1.is_on);
+
+        // Setting brightness on Ceiling updates only C1 and C2.
+        let s3 = handle.next_seq();
+        handle.send(AppCommand::ApplyAction {
+            target: BulbTarget::Group("Ceiling".to_string()),
+            action: BulbAction::SetBrightness(35),
+            seq: s3,
+        });
+        let st2 = wait_until(&handle, |s| !s.busy && s.last_completed_seq >= s3);
+        let c1 = st2.bulbs.iter().find(|b| b.device_id == "C1").unwrap();
+        let c2 = st2.bulbs.iter().find(|b| b.device_id == "C2").unwrap();
+        let d1 = st2.bulbs.iter().find(|b| b.device_id == "D1").unwrap();
+        assert_eq!(c1.brightness, 35);
+        assert_eq!(c2.brightness, 35);
+        assert_eq!(d1.brightness, 80);
+
+        handle.send(AppCommand::DeleteGroup("Ceiling".to_string()));
+        wait_until(&handle, |s| s.groups.is_empty());
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1097,6 +1291,7 @@ mod tests {
         handle.send(AppCommand::ApplyAction {
             target: BulbTarget::All,
             action: BulbAction::SetPower(true),
+            seq: handle.next_seq(),
         });
         let st = wait_until(&handle, |s| s.auth_halted);
         assert!(st.auth_halted);
@@ -1107,6 +1302,7 @@ mod tests {
         handle.send(AppCommand::ApplyAction {
             target: BulbTarget::All,
             action: BulbAction::SetPower(false),
+            seq: handle.next_seq(),
         });
         thread::sleep(Duration::from_millis(60));
         assert_eq!(backend.apply_calls.load(Ordering::SeqCst), calls_after_halt);
@@ -1120,6 +1316,7 @@ mod tests {
         handle.send(AppCommand::ApplyAction {
             target: BulbTarget::All,
             action: BulbAction::SetPower(true),
+            seq: handle.next_seq(),
         });
         let st2 = wait_until(&handle, |s| !s.auth_halted && !s.busy && s.bulbs[0].is_on);
         assert!(st2.bulbs[0].is_on);
@@ -1164,6 +1361,7 @@ mod tests {
         handle.send(AppCommand::ApplyAction {
             target: BulbTarget::All,
             action: BulbAction::SetPower(true),
+            seq: handle.next_seq(),
         });
         wait_until(&handle, |s| !s.busy && s.bulbs[0].is_on);
 
