@@ -88,7 +88,7 @@ const IDC_DLG_EDIT_2: usize = 205;
 
 #[inline]
 fn scale(px: i32, dpi: u32) -> i32 {
-    ((px as i64 * dpi as i64) + 48) / 96
+    (((px as i64 * dpi as i64) + 48) / 96) as i32
 }
 
 fn create_system_message_font(dpi: u32) -> HFONT {
@@ -115,7 +115,7 @@ fn create_system_message_font(dpi: u32) -> HFONT {
 }
 
 /// Registers the Win32 classes for the control panel and modal dialogs.
-pub fn register_window_classes(hinstance: HINSTANCE, icon: HICON) {
+pub(crate) fn register_window_classes(hinstance: HINSTANCE, icon: HICON) {
     let ctrl_class = to_wide(CONTROL_CLASS_NAME);
     let dlg_class = to_wide(DIALOG_CLASS_NAME);
     unsafe {
@@ -368,7 +368,7 @@ impl ControlWindowState {
 }
 
 /// Creates and displays the compact on-demand Win32 control window near the tray.
-pub fn open_control_window(
+pub(crate) fn open_control_window(
     hinstance: HINSTANCE,
     owner_hwnd: HWND,
     worker: Arc<WorkerHandle>,
@@ -483,7 +483,7 @@ pub fn open_control_window(
 }
 
 /// Updates an open control window from the latest worker `UiSnapshot`.
-pub fn refresh_control_window(hwnd: HWND, snap: &UiSnapshot) {
+pub(crate) fn refresh_control_window(hwnd: HWND, snap: &UiSnapshot) {
     if hwnd.is_null() {
         return;
     }
@@ -1050,7 +1050,7 @@ unsafe fn handle_control_command(
 }
 
 /// Outcome of the native Tapo credentials modal dialog.
-pub enum CredentialsOutcome {
+pub(crate) enum CredentialsOutcome {
     Save(TapoCredentials),
     Clear,
     Cancel,
@@ -1072,7 +1072,7 @@ struct ModalDialogState {
 }
 
 /// Shows a lightweight native Win32 modal dialog for Tapo account credentials.
-pub fn show_credentials_dialog(
+pub(crate) fn show_credentials_dialog(
     hinstance: HINSTANCE,
     owner: HWND,
     existing_email: &str,
@@ -1124,26 +1124,24 @@ pub fn show_credentials_dialog(
          -> HWND {
             let cw = to_wide(class);
             let tw = to_wide(text);
-            unsafe {
-                let child = CreateWindowExW(
-                    ex,
-                    cw.as_ptr(),
-                    tw.as_ptr(),
-                    WS_CHILD | WS_VISIBLE | style,
-                    s(x),
-                    s(y),
-                    s(w),
-                    s(h),
-                    hwnd,
-                    id as HMENU,
-                    hinstance,
-                    ptr::null(),
-                );
-                if !font.is_null() && !child.is_null() {
-                    SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
-                }
-                child
+            let child = CreateWindowExW(
+                ex,
+                cw.as_ptr(),
+                tw.as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                s(x),
+                s(y),
+                s(w),
+                s(h),
+                hwnd,
+                id as HMENU,
+                hinstance,
+                ptr::null(),
+            );
+            if !font.is_null() && !child.is_null() {
+                SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
             }
+            child
         };
 
         make(
@@ -1225,9 +1223,7 @@ pub fn show_credentials_dialog(
                 if !creds.is_complete() {
                     let msg = to_wide("Please enter both your Tapo email and password.");
                     let cap = to_wide("Tapo Tray");
-                    unsafe {
-                        MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
-                    }
+                    MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
                     st.action = DialogAction::Pending;
                     return false;
                 }
@@ -1303,26 +1299,24 @@ fn show_preset_name_dialog(owner: HWND) -> Option<String> {
          -> HWND {
             let cw = to_wide(class);
             let tw = to_wide(text);
-            unsafe {
-                let child = CreateWindowExW(
-                    ex,
-                    cw.as_ptr(),
-                    tw.as_ptr(),
-                    WS_CHILD | WS_VISIBLE | style,
-                    s(x),
-                    s(y),
-                    s(w),
-                    s(h),
-                    hwnd,
-                    id as HMENU,
-                    hinstance,
-                    ptr::null(),
-                );
-                if !font.is_null() && !child.is_null() {
-                    SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
-                }
-                child
+            let child = CreateWindowExW(
+                ex,
+                cw.as_ptr(),
+                tw.as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                s(x),
+                s(y),
+                s(w),
+                s(h),
+                hwnd,
+                id as HMENU,
+                hinstance,
+                ptr::null(),
+            );
+            if !font.is_null() && !child.is_null() {
+                SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
             }
+            child
         };
 
         make("STATIC", "Preset name:", SS_LEFT, 0, 12, 16, 84, 20, 0);

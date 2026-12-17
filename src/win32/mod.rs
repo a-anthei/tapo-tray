@@ -66,7 +66,7 @@ pub unsafe fn from_wide_ptr(ptr: *const u16) -> String {
 }
 
 /// Reads the current text of a Win32 control or window.
-pub fn get_window_text(hwnd: HWND) -> String {
+pub(crate) fn get_window_text(hwnd: HWND) -> String {
     if hwnd.is_null() {
         return String::new();
     }
@@ -85,7 +85,7 @@ pub fn get_window_text(hwnd: HWND) -> String {
 }
 
 /// Sets the text of a Win32 control or window.
-pub fn set_window_text(hwnd: HWND, text: &str) {
+pub(crate) fn set_window_text(hwnd: HWND, text: &str) {
     if hwnd.is_null() {
         return;
     }

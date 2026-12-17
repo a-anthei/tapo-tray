@@ -13,7 +13,6 @@ fn main() {
     };
     use tapo_tray::worker::{spawn_worker, WorkerHooks};
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
@@ -39,10 +38,7 @@ fn main() {
     let saved_creds = creds::load_credentials();
     let needs_creds = saved_creds.is_none();
 
-    let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
-
     let _ = tray::run_tray_loop(
-        hinstance,
         move |owner_hwnd| {
             // Convert HWND to usize so the notify closure is safely `Send + Sync`.
             let hwnd_raw = owner_hwnd as usize;

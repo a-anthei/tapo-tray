@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -315,10 +316,10 @@ impl TrayAppState {
 /// Creates the hidden tray owner window, attaches the system tray icon, and
 /// runs the blocking Win32 message loop until the user clicks Quit.
 pub fn run_tray_loop(
-    hinstance: HINSTANCE,
     worker_builder: impl FnOnce(HWND) -> Arc<WorkerHandle>,
     prompt_credentials_on_start: bool,
 ) -> Result<(), String> {
+    let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
     let icon_lit = icon::create_bulb_icon(true);
     let icon_dim = icon::create_bulb_icon(false);
     window::register_window_classes(hinstance, icon_lit);

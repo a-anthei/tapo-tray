@@ -38,8 +38,10 @@ pub fn load_credentials() -> Option<TapoCredentials> {
                 std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
             if bytes.len().is_multiple_of(2) {
                 let mut u16_buf: Vec<u16> = bytes
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_le_bytes(*pair))
                     .collect();
                 let s = String::from_utf16_lossy(&u16_buf);
                 u16_buf.zeroize();
