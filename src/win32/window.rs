@@ -517,24 +517,26 @@ unsafe fn build_control_children(hwnd: HWND, hinstance: HINSTANCE, dpi: u32) {
      -> HWND {
         let cw = to_wide(class);
         let tw = to_wide(text);
-        let child = CreateWindowExW(
-            ex,
-            cw.as_ptr(),
-            tw.as_ptr(),
-            WS_CHILD | WS_VISIBLE | style,
-            s(x),
-            s(y),
-            s(w),
-            s(h),
-            hwnd,
-            id as HMENU,
-            hinstance,
-            ptr::null(),
-        );
-        if !font.is_null() && !child.is_null() {
-            SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+        unsafe {
+            let child = CreateWindowExW(
+                ex,
+                cw.as_ptr(),
+                tw.as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                s(x),
+                s(y),
+                s(w),
+                s(h),
+                hwnd,
+                id as HMENU,
+                hinstance,
+                ptr::null(),
+            );
+            if !font.is_null() && !child.is_null() {
+                SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+            }
+            child
         }
-        child
     };
 
     // Row 1: Target selector + Discover + Credentials
@@ -1122,24 +1124,26 @@ pub fn show_credentials_dialog(
          -> HWND {
             let cw = to_wide(class);
             let tw = to_wide(text);
-            let child = CreateWindowExW(
-                ex,
-                cw.as_ptr(),
-                tw.as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                s(x),
-                s(y),
-                s(w),
-                s(h),
-                hwnd,
-                id as HMENU,
-                hinstance,
-                ptr::null(),
-            );
-            if !font.is_null() && !child.is_null() {
-                SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+            unsafe {
+                let child = CreateWindowExW(
+                    ex,
+                    cw.as_ptr(),
+                    tw.as_ptr(),
+                    WS_CHILD | WS_VISIBLE | style,
+                    s(x),
+                    s(y),
+                    s(w),
+                    s(h),
+                    hwnd,
+                    id as HMENU,
+                    hinstance,
+                    ptr::null(),
+                );
+                if !font.is_null() && !child.is_null() {
+                    SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+                }
+                child
             }
-            child
         };
 
         make(
@@ -1221,7 +1225,9 @@ pub fn show_credentials_dialog(
                 if !creds.is_complete() {
                     let msg = to_wide("Please enter both your Tapo email and password.");
                     let cap = to_wide("Tapo Tray");
-                    MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+                    unsafe {
+                        MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+                    }
                     st.action = DialogAction::Pending;
                     return false;
                 }
@@ -1297,24 +1303,26 @@ fn show_preset_name_dialog(owner: HWND) -> Option<String> {
          -> HWND {
             let cw = to_wide(class);
             let tw = to_wide(text);
-            let child = CreateWindowExW(
-                ex,
-                cw.as_ptr(),
-                tw.as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                s(x),
-                s(y),
-                s(w),
-                s(h),
-                hwnd,
-                id as HMENU,
-                hinstance,
-                ptr::null(),
-            );
-            if !font.is_null() && !child.is_null() {
-                SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+            unsafe {
+                let child = CreateWindowExW(
+                    ex,
+                    cw.as_ptr(),
+                    tw.as_ptr(),
+                    WS_CHILD | WS_VISIBLE | style,
+                    s(x),
+                    s(y),
+                    s(w),
+                    s(h),
+                    hwnd,
+                    id as HMENU,
+                    hinstance,
+                    ptr::null(),
+                );
+                if !font.is_null() && !child.is_null() {
+                    SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
+                }
+                child
             }
-            child
         };
 
         make("STATIC", "Preset name:", SS_LEFT, 0, 12, 16, 84, 20, 0);
