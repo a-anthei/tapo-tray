@@ -27,15 +27,14 @@ Tested on **Tapo L530E (v3.40)** and compatible with Tapo multicolor bulbs that 
 ## Prerequisites
 
 1. **Windows 10 or Windows 11** (64-bit).
-2. Your bulbs must already be set up in the **Tapo mobile app** and connected to the same home network as your PC (Ethernet PC + 2.4 GHz Wi-Fi bulbs on an access-point router works as long as Guest Wi-Fi / AP Isolation is off).
+2. Your bulbs must already be set up in the **Tapo mobile app** and connected to the same home network as your PC
 3. In the Tapo mobile app, enabling **Third-Party Compatibility** (`Me → Third-Party Services`) is recommended for the most reliable local control.
 
 ## Installation
 
 ### Option 1: Download Prebuilt Binary
 1. Open the latest passing workflow run under **GitHub Actions → Build & Test**.
-2. Download the **`tapo-tray-windows-x64`** artifact and extract `tapo-tray.exe` to any folder you like (for example, `C:\Users\<You>\AppData\Local\Programs\tapo-tray\`).
-
+2. Download the **`tapo-tray-windows-x64`** artifact and extract `tapo-tray.exe` to any folder you like
 ### Option 2: Build From Source
 Requires the [Rust toolchain](https://rustup.rs/) on Windows:
 
